@@ -9,20 +9,24 @@
     '/backend-api/wham/usage'
   ];
   const POLL_MS = 60_000;
+  const TIMEOUT_MS = 12_000;
   const MESSAGE_DATA = 'YY_CODEX_USAGE_DATA';
   const MESSAGE_ERROR = 'YY_CODEX_USAGE_ERROR';
   const MESSAGE_REQUEST = 'YY_CODEX_USAGE_REQUEST';
+  const MESSAGE_RESET = 'YY_CODEX_USAGE_RESET';
 
   const nativeFetch = window.fetch.bind(window);
   let authHeader = null;
   let accountId = null;
-  let lastPayload = null;
-  let lastFetchAt = 0;
+  let cached = null;
+  let lastFailed = false;
+  let generation = 0;
+  let sequence = 0;
   let inFlight = null;
-  let retryTimer = null;
+  let timer = null;
 
   function post(type, payload = {}) {
-    window.postMessage({ source: 'yy-codex-usage-meter', type, ...payload }, '*');
+    window.postMessage({ source: 'yy-codex-usage-meter', type, ...payload }, location.origin);
   }
 
   function isBackendUrl(url) {
@@ -62,31 +66,55 @@
     if (!isBackendUrl(url)) return;
 
     const nextAuth = headers.get('authorization');
-    const nextAccount = headers.get('chatgpt-account-id') || headers.get('ChatGPT-Account-Id');
-    const changed =
-      (nextAuth && nextAuth !== authHeader) ||
-      (nextAccount && nextAccount !== accountId);
+    const nextAccount = headers.get('chatgpt-account-id');
+    const authChanged = nextAuth && nextAuth !== authHeader;
+    if (!authChanged && !(nextAccount && nextAccount !== accountId)) return;
 
-    if (nextAuth) authHeader = nextAuth;
-    if (nextAccount) accountId = nextAccount;
+    if (authChanged) authHeader = nextAuth;
+    // Never pair a new login with the previous login's workspace.
+    if (authChanged || nextAccount) accountId = nextAccount;
+    generation++;
+    inFlight?.abort();
+    inFlight = null;
+    cached = null;
+    lastFailed = false;
+    post(MESSAGE_RESET);
+    schedule(isUsageUrl(url) ? 1_500 : 0);
+  }
 
-    if (changed) {
-      setTimeout(() => refresh(true), 0);
+  function usageWindow(value) {
+    if (!value || typeof value !== 'object') return null;
+    const result = {};
+    for (const key of ['used_percent', 'limit_window_seconds', 'reset_at', 'reset_after_seconds']) {
+      const raw = value[key];
+      if (typeof raw !== 'number' && !(typeof raw === 'string' && raw.trim())) continue;
+      if (Number.isFinite(Number(raw))) result[key] = Number(raw);
     }
+    return result;
   }
 
-  function emitPayload(payload) {
-    if (!payload?.rate_limit) return;
-    lastPayload = payload;
-    post(MESSAGE_DATA, { payload, fetchedAt: Date.now() });
+  // Page requests and extension polls can finish out of order. Only deliver the fields the UI uses.
+  function acceptUsage(data, request) {
+    if (request.generation !== generation || (cached && request.id < cached.id)) return;
+    const primary_window = usageWindow(data?.rate_limit?.primary_window);
+    const secondary_window = usageWindow(data?.rate_limit?.secondary_window);
+    if (primary_window?.used_percent == null && secondary_window?.used_percent == null) {
+      throw new Error('Missing usage windows');
+    }
+    const payload = {
+      plan_type: typeof data.plan_type === 'string' ? data.plan_type : '',
+      rate_limit: { primary_window, secondary_window }
+    };
+    cached = { payload, fetchedAt: Date.now(), id: request.id };
+    lastFailed = false;
+    post(MESSAGE_DATA, cached);
+    schedule(POLL_MS);
   }
 
-  async function inspectUsageResponse(response, url) {
-    if (!isUsageUrl(url)) return;
+  async function inspectUsageResponse(response, request) {
     try {
       if (!response.ok) return;
-      const payload = await response.clone().json();
-      emitPayload(payload);
+      acceptUsage(await response.clone().json(), request);
     } catch {}
   }
 
@@ -97,8 +125,9 @@
       captureAuth(mergeHeaders(input, init), url);
     } catch {}
 
+    const request = isUsageUrl(url) ? { generation, id: ++sequence } : null;
     const promise = nativeFetch(input, init);
-    promise.then((response) => inspectUsageResponse(response, url)).catch(() => {});
+    if (request) promise.then((response) => inspectUsageResponse(response, request)).catch(() => {});
     return promise;
   };
 
@@ -132,10 +161,11 @@
     if (meta) {
       captureAuth(meta.headers, meta.url);
       if (isUsageUrl(meta.url)) {
+        const request = { generation, id: ++sequence };
         this.addEventListener('load', () => {
           try {
-            if (this.status >= 200 && this.status < 300) {
-              emitPayload(JSON.parse(this.responseText));
+            if (xhrMeta.get(this) === meta && this.status >= 200 && this.status < 300) {
+              acceptUsage(this.responseType === 'json' ? this.response : JSON.parse(this.responseText), request);
             }
           } catch {}
         }, { once: true });
@@ -151,79 +181,60 @@
     return headers;
   }
 
-  async function fetchEndpoint(path) {
+  async function fetchEndpoint(path, signal) {
     const response = await nativeFetch(path, {
       method: 'GET',
       headers: requestHeaders(),
       credentials: 'include',
-      cache: 'no-store'
+      cache: 'no-store',
+      signal
     });
 
-    if (!response.ok) {
-      const error = new Error(`HTTP ${response.status}`);
-      error.status = response.status;
-      throw error;
-    }
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
-    const payload = await response.json();
-    if (!payload?.rate_limit) throw new Error('usage response missing rate_limit');
-    return payload;
+    return response.json();
   }
 
-  async function refresh(force = false) {
-    const now = Date.now();
-    if (!force && now - lastFetchAt < POLL_MS) {
-      if (lastPayload) emitPayload(lastPayload);
-      return lastPayload;
-    }
-    if (inFlight) return inFlight;
+  function schedule(delay, retry = true) {
+    clearTimeout(timer);
+    timer = setTimeout(() => refresh(true, retry), delay);
+  }
 
-    inFlight = (async () => {
-      let lastError = null;
-      for (const endpoint of ENDPOINTS) {
-        try {
-          const payload = await fetchEndpoint(endpoint);
-          lastFetchAt = Date.now();
-          emitPayload(payload);
-          return payload;
-        } catch (error) {
-          lastError = error;
-        }
+  async function refresh(force = false, retry = true) {
+    if (document.hidden || inFlight) return;
+    if (!force && !lastFailed && cached && Date.now() - cached.fetchedAt < POLL_MS) {
+      post(MESSAGE_DATA, cached);
+      return;
+    }
+    clearTimeout(timer);
+    const request = { generation, id: ++sequence };
+    let message;
+    for (const endpoint of ENDPOINTS) {
+      const controller = new AbortController();
+      inFlight = controller;
+      const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
+      try {
+        acceptUsage(await fetchEndpoint(endpoint, controller.signal), request);
+        return;
+      } catch (error) {
+        if (request.generation !== generation || (cached && request.id < cached.id)) return;
+        message = controller.signal.aborted ? 'Timeout' : error.message;
+      } finally {
+        clearTimeout(timeout);
+        if (inFlight === controller) inFlight = null;
       }
-
-      post(MESSAGE_ERROR, {
-        message: lastError?.message || 'Unable to read Codex usage',
-        hasAuth: Boolean(authHeader),
-        hasAccountId: Boolean(accountId)
-      });
-      throw lastError || new Error('Unable to read Codex usage');
-    })().finally(() => {
-      inFlight = null;
-    });
-
-    return inFlight;
-  }
-
-  function scheduleRetry() {
-    clearTimeout(retryTimer);
-    retryTimer = setTimeout(() => refresh(true).catch(() => {}), 4_000);
+    }
+    lastFailed = true;
+    post(MESSAGE_ERROR, { message: message || 'Unable to read Codex usage' });
+    schedule(retry ? 4_000 : POLL_MS, !retry);
   }
 
   window.addEventListener('message', (event) => {
     const data = event.data;
     if (event.source !== window || data?.source !== 'yy-codex-usage-widget') return;
-    if (data.type === MESSAGE_REQUEST) {
-      if (lastPayload && Date.now() - lastFetchAt < POLL_MS) emitPayload(lastPayload);
-      refresh(Boolean(data.force)).catch(() => scheduleRetry());
-    }
+    if (data.type === MESSAGE_REQUEST) refresh(Boolean(data.force));
   });
 
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && Date.now() - lastFetchAt >= POLL_MS) {
-      refresh(true).catch(() => scheduleRetry());
-    }
-  });
-
-  setTimeout(() => refresh(true).catch(() => scheduleRetry()), 1_500);
-  setInterval(() => refresh(false).catch(() => {}), POLL_MS);
+  // widget.js sends a non-forced request at startup and on return to the tab.
+  schedule(1_500);
 })();

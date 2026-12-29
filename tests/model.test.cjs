@@ -19,7 +19,8 @@ globalThis.location = { href: 'https://chatgpt.com/', origin: 'https://chatgpt.c
 let nextBody = '';
 let nextType = 'text/event-stream';
 let nextHeaders = {};
-window.fetch = async () => new Response(nextBody, { headers: { 'content-type': nextType, ...nextHeaders } });
+let nextStatus = 200;
+window.fetch = async () => new Response(nextBody, { status: nextStatus, headers: { 'content-type': nextType, ...nextHeaders } });
 
 class FakeSocket {
   constructor(url) { this.url = url; this.handlers = []; }
@@ -378,6 +379,110 @@ function ev(pathNeedle) {
   await sleep();
   check('MATCH', cur().decision, 'MATCH');
   check('marked', cur().matchUncertain, true);
+
+  console.log('\n[31] Unowned WebSocket frames cannot change the card or close a Work turn');
+  nextBody = sse({ type: 'stream_handoff', conversation_id: 'c31', turn_exchange_id: 'tex-31' });
+  await send(req(undefined, 'c31'));
+  await sleep();
+  const ws31 = new window.WebSocket('wss://ws.chatgpt.com/stream');
+  const stray = { type: 'server_ste_metadata', model_slug: 'gpt-mini', product_experience: 'chat' };
+  ws31.emit(JSON.stringify(stray));
+  ws31.emit(JSON.stringify({ message: { id: 'stray', author: { role: 'assistant' },
+    end_turn: true, metadata: { model_slug: 'gpt-other' } } }));
+  ws31.emit(JSON.stringify({ type: 'conversation_turn_done' }));
+  await sleep();
+  check('no execution fallback', cur().exec, []);
+  check('no request fallback', cur().requested, '');
+  check('no telemetry', cur().flags, {});
+  check('still open', cur().closed, false);
+  check('diagnostic retained', ev('model_slug').approx, true);
+
+  console.log('\n[32] The same value later received with a turn id is decisive');
+  ws31.emit(JSON.stringify({ ...stray, turn_exchange_id: 'tex-31', product_experience: 'work' }));
+  await sleep();
+  check('confirmed value survives deduplication', cur().effective, 'gpt-mini');
+  check('unowned echo cannot supply req', cur().decision, 'UNKNOWN');
+  check('confirmed telemetry', cur().flags.product_experience, 'work');
+
+  console.log('\n[33] A topic-only handoff stays open until the owned completion');
+  nextBody = sse({ type: 'stream_handoff', conversation_id: 'c33',
+    options: [{ type: 'subscribe_ws_topic', topic_id: 'topic-33' }] });
+  await send(req('gpt-pro', 'c33'));
+  await sleep();
+  check('open after handoff', cur().closed, false);
+  ws31.emit(JSON.stringify({ data: { encoded_item: named('server_ste_metadata',
+    { conversation_id: 'c33', model_slug: 'gpt-pro' }) } }));
+  await sleep();
+  check('inner SSE conversation anchors STE', cur().decision, 'MATCH');
+  ws31.emit(JSON.stringify({ topic_id: 'topic-33', type: 'conversation_turn_done' }));
+  await sleep();
+  check('owned completion closes turn', cur().closed, true);
+
+  console.log('\n[34] An exchange id on a normal response is not a handoff');
+  nextBody = sse({ message: { author: { role: 'assistant' }, metadata: { turn_exchange_id: 'tex-34' } } }) + DONE;
+  await send(req('gpt-pro', 'c34'));
+  await sleep();
+  check('HTTP finished', cur().closed, true);
+
+  console.log('\n[35] Nested exchange id anchors encoded SSE even without an outer topic');
+  nextBody = sse({ type: 'stream_handoff', conversation_id: 'c35', turn_exchange_id: 'tex-35' });
+  await send(req('gpt-pro', 'c35'));
+  await sleep();
+  ws31.emit(JSON.stringify({ data: { encoded_item: sse({ type: 'server_ste_metadata',
+    turn_exchange_id: 'tex-35', metadata: { model_slug: 'gpt-mini' } }) } }));
+  await sleep();
+  check('inner exchange anchors STE', cur().decision, 'ROUTED');
+
+  console.log('\n[36] A copied request field cannot prove which model ran');
+  nextBody = DONE;
+  await send(req('gpt-pro', 'c36', { effective_model: 'gpt-pro' }), 'f/conversation', { 'x-effective-model': 'gpt-pro' });
+  await sleep();
+  check('request-only fields are never execution evidence', cur().effective, '');
+  check('no false match', cur().decision, 'UNKNOWN');
+
+  console.log('\n[37] Other exchanges in the same conversation cannot close this turn');
+  nextBody = sse({ type: 'stream_handoff', conversation_id: 'c37', turn_exchange_id: 'tex-37' });
+  await send(req('gpt-pro', 'c37'));
+  await sleep();
+  ws31.emit(JSON.stringify({ ...stray, conversation_id: 'c37', turn_exchange_id: 'other-37' }));
+  ws31.emit(JSON.stringify({ type: 'conversation_turn_done', conversation_id: 'c37', turn_exchange_id: 'other-37' }));
+  await sleep();
+  check('other exchange ignored', cur().effective, '');
+  check('no early close', cur().closed, false);
+
+  console.log('\n[38] Nested ids can contradict the conversation in the outer envelope');
+  ws31.emit(JSON.stringify({ conversation_id: 'c37', data: { encoded_item: sse({ ...stray, turn_exchange_id: 'other-37' }) } }));
+  await sleep();
+  check('conflicting nested exchange ignored', cur().effective, '');
+
+  console.log('\n[39] HTTP errors do not turn an echoed model into a match');
+  nextStatus = 429; nextType = 'application/json';
+  nextBody = JSON.stringify({ model: 'gpt-pro', error: 'rate_limit' });
+  const errorResponse = await send(req('gpt-pro', 'c39'));
+  await sleep();
+  check('page can still read response', (await errorResponse.json()).model, 'gpt-pro');
+  check('no false match', cur().decision, 'UNKNOWN');
+  check('reported failure', cur().state, '请求失败');
+  check('no more waiting', cur().closed, true);
+
+  console.log('\n[40] Empty successful response also ends the wait');
+  nextStatus = 204; nextBody = null;
+  await send(req('gpt-pro', 'c40'));
+  await sleep();
+  check('no more waiting', cur().closed, true);
+  check('insufficient evidence', cur().decision, 'UNKNOWN');
+
+  console.log('\n[41] Failed XHR cannot supply execution evidence');
+  const failedXhr = new window.XMLHttpRequest();
+  failedXhr.open('POST', '/backend-api/f/conversation');
+  failedXhr.status = 500;
+  failedXhr.responseText = JSON.stringify({ model: 'gpt-mini' });
+  failedXhr.send(JSON.stringify(req('gpt-pro', 'c41')));
+  failedXhr.complete();
+  await sleep();
+  check('no false route', cur().decision, 'UNKNOWN');
+  check('failed XHR closed', cur().closed, true);
+  check('failure state', cur().state, '请求失败');
 
   console.log(failed ? `\n${failed} test(s) failed\n` : '\nAll tests passed\n');
   process.exit(failed ? 1 : 0);

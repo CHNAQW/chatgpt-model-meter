@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  // ISOLATED world. Adds the model-route block to the existing quota widget; widget.js remains untouched.
+  // ISOLATED world. Adds the model-route block to the quota widget.
   if (window.__YY_MUM_UI__) return;
   window.__YY_MUM_UI__ = true;
 
@@ -29,18 +29,18 @@
     zh: {
       waitingSend: '等待发送', noMessages: '这个标签页还没发出过消息', notCaptured: '未捕获',
       waitingEvidence: '收集证据中…', waitingEvidenceHelp: '请求已经发出，仍在收集本轮的模型证据。流结束前判定可能继续变化。',
-      noEffective: '无可信 effective', matchHelp: '可信 effective model 与 requested model 一致',
-      routedHelp: '可信 effective model 明确与 requested model 不同',
+      noEffective: '未确认执行模型', matchHelp: '服务端报告的执行模型与请求模型一致',
+      routedHelp: '服务端报告的执行模型与请求模型不同',
       suspiciousHelp: '出现其他模型或相互冲突的证据，但目前不足以确认实际路由',
       unknownHelp: '没有足够的可信模型证据判断是否发生路由',
       surface: '产品线', requestTier: '请求档位', autoReasoning: '自动转推理', autoSwitcher: '自动切换器',
       switchRace: '切换竞速', search: '联网搜索', cluster: '集群', useCase: '用途', toolInvoked: '调用工具',
       toolName: '工具名', plan: '套餐', latency: '首字延迟', none: '无', yes: '是', no: '否',
-      ui: '界面', effort: '强度', api: '接口', status: '状态', approxInline: '（按最近一次发送推断关联）',
-      requestTitle: '本轮 requested / selected model', runTitle: '本轮可信 effective / authoritative model',
+      ui: '界面', effort: '强度', api: '接口', status: '状态', approxInline: '（含未确认归属的证据）',
+      requestTitle: '本轮请求模型', runTitle: '本轮执行模型',
       surfaceTitle: '服务端遥测报告的产品线', empty: '发一条消息，这里会显示本轮模型证据。', thisTurn: '这一轮',
-      debug: 'Debug / Raw Evidence', requested: 'Requested', effective: 'Effective', verdict: 'Verdict', reason: 'Reason',
-      evidenceNone: '没有捕获到 model-related 字段', raw: 'raw', canonical: 'canonical', ignoredContext: '历史上下文，不参与本轮判定',
+      debug: 'Debug / Raw Evidence', requested: '请求模型', effective: '执行模型', verdict: '判定', reason: '依据',
+      evidenceNone: '没有捕获到模型相关字段', raw: '原始值', canonical: '规整值', ignoredContext: '历史上下文，不参与本轮判定',
       sourceRequest: 'request', sourceResponse: 'response', sourceSse: 'SSE', sourceHeader: 'header',
       categoryRequested: 'requested / selected', categoryEffective: 'effective / authoritative', categoryAuxiliary: 'auxiliary', categoryUnknown: 'unknown', categoryAdjacent: '模型相关（不参与判定）', categorySubdispatch: '生图/子调用（不参与判定）',
       copyAll: '复制全部', copied: '已复制', copyFailed: '复制失败，请手动选中',
@@ -58,7 +58,7 @@
       surface: 'Surface', requestTier: 'Request tier', autoReasoning: 'Auto reasoning', autoSwitcher: 'Auto switcher',
       switchRace: 'Switch race', search: 'Web search', cluster: 'Cluster', useCase: 'Use case', toolInvoked: 'Tool invoked',
       toolName: 'Tool name', plan: 'Plan', latency: 'First-token latency', none: 'None', yes: 'Yes', no: 'No',
-      ui: 'UI', effort: 'Effort', api: 'API', status: 'Status', approxInline: ' (associated with latest send)',
+      ui: 'UI', effort: 'Effort', api: 'API', status: 'Status', approxInline: ' (includes unconfirmed evidence)',
       requestTitle: 'Requested / selected model for this turn', runTitle: 'Trusted effective / authoritative model for this turn',
       surfaceTitle: 'Product surface reported by server telemetry', empty: 'Send a message to see model evidence for the turn.', thisTurn: 'this turn',
       debug: 'Debug / Raw Evidence', requested: 'Requested', effective: 'Effective', verdict: 'Verdict', reason: 'Reason',
@@ -105,8 +105,24 @@
   };
   function localizeNote(note) { return resolvedLanguage() === 'en' ? (NOTE_EN[note] || note) : note; }
 
-  function savePrefs() {
-    try { chrome.storage.sync.set({ [PREF_KEY]: prefs }); } catch {}
+  const REASON_ZH = {
+    'No authoritative model evidence': '未收到能够确认执行模型的服务端字段',
+    'Conflicting highest-authority model evidence': '优先级最高的字段给出了不同的执行模型',
+    'Authoritative evidence at different tiers names different models': '不同优先级的执行模型字段互相矛盾',
+    'Authoritative effective model matches requested model after canonicalization': '规整后的请求模型与执行模型一致',
+    'Authoritative effective model differs from requested model': '服务端报告的执行模型与请求模型不同',
+    'Requested selector is not a concrete model identity': '请求使用了自动选择等选项，无法和具体模型比较',
+    'Requested model was not captured': '未捕获本轮请求模型，无法比较',
+    'A different model appears only in non-authoritative evidence': '其他字段出现了不同的模型名，尚无法确认执行模型',
+    'Request failed': '请求失败，无法确认执行模型'
+  };
+  function decisionReason(turn) {
+    const reason = turn.decisionReason || '--';
+    return resolvedLanguage() === 'zh' ? REASON_ZH[reason] || reason : reason;
+  }
+
+  async function savePrefs() {
+    try { await chrome.storage.sync.set({ [PREF_KEY]: prefs }); } catch {}
   }
   async function loadPrefs() {
     try {
@@ -156,7 +172,8 @@
     if (!turn) return { code: 'idle', chip: '--', req: '--', run: t('waitingSend'), help: t('noMessages') };
 
     const req = turn.requested || t('notCaptured');
-    const effective = turn.effective || (Array.isArray(turn.exec) && turn.exec.length ? [...new Set(turn.exec)].join(' / ') : '');
+    // An explicitly empty v3 verdict means there is no trusted model. Only older snapshots lack this field.
+    const effective = turn.effective ?? (Array.isArray(turn.exec) ? [...new Set(turn.exec)].join(' / ') : '');
 
     // Keep the in-progress state visually distinct until authoritative evidence arrives.
     if (!effective && !turn.closed) {
@@ -250,7 +267,7 @@
       // 只使用列表以下真正剩余的可视空间。内容较少时 max-height 不会强制拉长；
       // 内容较多时，证据列表在碰到视口底部之前开始自身滚动。
       const available = Math.floor(viewportBottom - listTop - trailing - bottomPadding - 10);
-      list.style.maxHeight = `${Math.max(48, available)}px`;
+      list.style.maxHeight = available >= 100 ? `${available}px` : 'none';
     });
   }
 
@@ -266,7 +283,7 @@
       el('dt', null, t('requested')), el('dd', null, turn.requested || t('notCaptured')),
       el('dt', null, t('effective')), el('dd', null, turn.effective || t('noEffective')),
       el('dt', null, t('verdict')), el('dd', 'yy-mum-verdict-text', (turn.decision || legacyDecision(turn)) + (turn.decision === 'MATCH' && turn.matchUncertain ? '?' : '')),
-      el('dt', null, t('reason')), el('dd', null, turn.decisionReason || '--')
+      el('dt', null, t('reason')), el('dd', null, decisionReason(turn))
     );
     details.append(overview);
 
@@ -306,6 +323,7 @@
     else details.append(el('div', 'yy-mum-debug-events', `${t('events')}: ${t('noEvent')}`));
 
     details.addEventListener('toggle', () => {
+      if (!details.isConnected || prefs.debug === details.open) return;
       prefs.debug = details.open;
       savePrefs();
       if (details.open) fitDebugToViewport();
@@ -320,7 +338,7 @@
       `${t('requested')}: ${turn.requested || t('notCaptured')}`,
       `${t('effective')}: ${turn.effective || t('noEffective')}`,
       `${t('verdict')}: ${verdictText}`,
-      `${t('reason')}: ${turn.decisionReason || '--'}`,
+      `${t('reason')}: ${decisionReason(turn)}`,
       ...detailLines(turn).map(([k, v]) => `${k}: ${v}`),
       ''
     ];
@@ -372,12 +390,12 @@
 
     const reqVal = block.querySelector('.yy-mum-reqval');
     reqVal.textContent = v.req;
-    reqVal.title = t('requestTitle');
+    reqVal.title = `${t('requestTitle')} · ${v.req}`;
 
     const runVal = block.querySelector('.yy-mum-runval');
     runVal.textContent = v.run;
     runVal.dataset.code = v.code;
-    runVal.title = t('runTitle');
+    runVal.title = `${t('runTitle')} · ${v.run}`;
 
     const tag = block.querySelector('.yy-mum-surface');
     const surface = turn?.flags?.product_experience || '';
@@ -393,6 +411,7 @@
 
     const body = block.querySelector('.yy-mum-body');
     body.hidden = !prefs.open;
+    block.querySelector('.yy-mum-rows').setAttribute('aria-expanded', String(prefs.open));
     block.querySelector('.yy-mum-caret').textContent = prefs.open ? '▾' : '▸';
     if (!prefs.open) return;
     if (selectionInsideBody()) { renderHeld = true; return; }
@@ -423,7 +442,7 @@
     style.textContent = `
       #${HOST_ID} .yy-mum-block { margin-top: 6px; padding-top: 7px; border-top: 1px solid color-mix(in srgb, currentColor 13%, transparent); }
       @supports not (background: color-mix(in srgb, black 10%, transparent)) { #${HOST_ID} .yy-mum-block { border-top-color: rgba(127,127,127,.2); } }
-      #${HOST_ID} .yy-mum-rows { display: grid; grid-template-columns: 26px minmax(0,1fr) auto auto auto; align-items: center; gap: 1px 7px; line-height: 1.55; cursor: pointer; }
+      #${HOST_ID} .yy-mum-rows { display: grid; width: 100%; padding: 0; margin: 0; background: transparent; color: inherit; border: 0; text-align: left; font: inherit; grid-template-columns: 2em minmax(0,1fr) auto auto auto; align-items: center; gap: 1px 7px; line-height: 1.55; cursor: pointer; }
       #${HOST_ID} .yy-mum-key { font-weight: 700; letter-spacing: .02em; opacity: .82; }
       #${HOST_ID} .yy-mum-main { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
       #${HOST_ID} .yy-mum-reqval { opacity: .72; }
@@ -445,13 +464,13 @@
       #${HOST_ID}[data-theme="dark"] .yy-mum-chip[data-code="routed"] { color: #efa845; }
       #${HOST_ID}[data-theme="dark"] .yy-mum-chip[data-code="suspicious"] { color: #d7b95a; }
       #${HOST_ID} .yy-mum-caret { opacity: .5; font-size: .8em; }
-      #${HOST_ID} .yy-mum-body { margin-top: 4px; font-size: .9em; line-height: 1.45; }
+      #${HOST_ID} .yy-mum-body { margin-top: 4px; font-size: .9em; line-height: 1.45; max-height: calc(100vh - 192px); overflow: auto; overscroll-behavior: contain; }
       #${HOST_ID} .yy-mum-body[hidden] { display: none; }
       #${HOST_ID} .yy-mum-empty { opacity: .62; }
       #${HOST_ID} .yy-mum-time { opacity: .5; margin-bottom: 3px; }
       #${HOST_ID} .yy-mum-dl, #${HOST_ID} .yy-mum-debug-overview { display: grid; grid-template-columns: 76px minmax(0,1fr); gap: 2px 8px; margin: 0; }
       #${HOST_ID} .yy-mum-dl dt, #${HOST_ID} .yy-mum-debug-overview dt { opacity: .6; }
-      #${HOST_ID} .yy-mum-dl dt { white-space: nowrap; }
+      #${HOST_ID} .yy-mum-dl dt, #${HOST_ID} .yy-mum-debug-overview dt { overflow-wrap: anywhere; }
       #${HOST_ID} .yy-mum-dl dd, #${HOST_ID} .yy-mum-debug-overview dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; font-variant-numeric: tabular-nums; }
       #${HOST_ID} .yy-mum-note { margin-top: 5px; opacity: .62; }
       #${HOST_ID} .yy-mum-debug { margin-top: 7px; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); padding-top: 5px; }
@@ -482,7 +501,8 @@
   function build(host) {
     styles();
     block = el('div', 'yy-mum-block');
-    const rows = el('div', 'yy-mum-rows');
+    const rows = el('button', 'yy-mum-rows');
+    rows.type = 'button';
     rows.append(
       el('span', 'yy-mum-key', 'req'), el('span', 'yy-mum-main yy-mum-reqval', '--'), el('span'), el('span'), el('span'),
       el('span', 'yy-mum-key', 'run'), el('span', 'yy-mum-main yy-mum-runval', t('waitingSend')), el('span', 'yy-mum-surface'),
