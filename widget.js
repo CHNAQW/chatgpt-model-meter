@@ -7,6 +7,7 @@
   const MESSAGE_DATA = 'YY_CODEX_USAGE_DATA';
   const MESSAGE_ERROR = 'YY_CODEX_USAGE_ERROR';
   const MESSAGE_REQUEST = 'YY_CODEX_USAGE_REQUEST';
+  const MESSAGE_RESET = 'YY_CODEX_USAGE_RESET';
   const WIDGET_ID = 'yy-codex-usage-meter';
   const SETTINGS_KEY = 'yyCodexUsageMeterSettings';
 
@@ -35,7 +36,8 @@
       textColor: '文字颜色', cardColor: '卡片颜色', opacity: '透明度',
       followTheme: '跟随主题', reset: '恢复默认', settings: '显示设置',
       usageTitle: 'Work / Codex 剩余额度', clickRefresh: '点击卡片立即刷新。',
-      readError: '暂时读取不到额度', retry: '点击卡片重试。'
+      readError: '暂时读取不到额度', retry: '点击重试', stale: '旧数据',
+      loading: '更新中…', updated: '上次更新', resetAt: '预计重置（本地时间）'
     },
     en: {
       settingsTitle: 'Display settings', language: 'Language', modelRouting: 'Model routing', autoHide: 'Auto-hide',
@@ -43,7 +45,8 @@
       textColor: 'Text color', cardColor: 'Card color', opacity: 'Opacity',
       followTheme: 'Follow theme', reset: 'Reset', settings: 'Display settings',
       usageTitle: 'Work / Codex remaining quota', clickRefresh: 'Click the card to refresh.',
-      readError: 'Unable to read quota right now', retry: 'Click the card to retry.'
+      readError: 'Unable to read quota right now', retry: 'Retry', stale: 'Stale',
+      loading: 'Updating…', updated: 'Last updated', resetAt: 'Estimated reset (local time)'
     }
   };
 
@@ -59,6 +62,8 @@
   }
 
   let payload = null;
+  let fetchedAt = 0;
+  let loading = true;
   let lastError = '';
   let widget = null;
   let fiveHourValue = null;
@@ -76,7 +81,7 @@
   }
 
   function remainingPercent(windowData) {
-    if (!windowData || typeof windowData.used_percent !== 'number') return null;
+    if (!Number.isFinite(windowData?.used_percent)) return null;
     return clamp(Math.round((100 - windowData.used_percent) * 10) / 10, 0, 100);
   }
 
@@ -91,14 +96,17 @@
     return used === 0 && total > 0 && remaining >= total - 5;
   }
 
-  function formatCountdown(windowData, primary = false) {
-    if (!windowData) return '--';
-    if (primary && isPrimaryInactive(windowData)) return '-';
+  function resetTime(windowData) {
+    const absolute = Number(windowData.reset_at);
+    if (Number.isFinite(absolute) && absolute > 0) return absolute * 1000;
+    // Relative resets are measured from the response, not from each redraw or cache replay.
+    const seconds = windowData.reset_after_seconds;
+    return fetchedAt && Number.isFinite(seconds) && seconds >= 0 ? fetchedAt + seconds * 1000 : 0;
+  }
 
-    const resetAt = Number(windowData.reset_at);
-    if (!Number.isFinite(resetAt) || resetAt <= 0) return '--';
-
-    let totalMinutes = Math.max(0, Math.ceil((resetAt * 1000 - Date.now()) / 60_000));
+  function formatCountdown(resetAt) {
+    if (!resetAt) return '--';
+    let totalMinutes = Math.max(0, Math.ceil((resetAt - Date.now()) / 60_000));
     if (totalMinutes <= 0) return '0m';
 
     const days = Math.floor(totalMinutes / 1440);
@@ -218,9 +226,9 @@
     applySettings();
   }
 
-  function saveSettings() {
+  async function saveSettings() {
     try {
-      chrome.storage.sync.set({ [SETTINGS_KEY]: currentSettings });
+      await chrome.storage.sync.set({ [SETTINGS_KEY]: currentSettings });
     } catch {}
   }
 
@@ -377,8 +385,8 @@
         --yy-font-size: 13px;
         position: fixed;
         top: 10px;
-        left: 232px;
-        width: 304px;
+        left: 12px;
+        width: min(304px, 100vw - 24px);
         box-sizing: border-box;
         z-index: 2147483000;
         padding: 10px 12px 11px;
@@ -397,20 +405,19 @@
           opacity 120ms ease, background-color 120ms ease, color 120ms ease;
       }
 
-      #${WIDGET_ID}[data-auto-hide="true"]:not(:hover):not(.yy-cum-settings-open):not(.yy-cum-hover-buffer) {
+      #${WIDGET_ID}[data-auto-hide="true"]:not(:hover, .yy-cum-settings-open, .yy-cum-hover-buffer, :has(:focus-visible)) {
         width: 112px;
+        --yy-collapsed-title: 12px;
         padding: 7px 10px;
       }
 
-      #${WIDGET_ID}[data-auto-hide="true"]:not(:hover):not(.yy-cum-settings-open):not(.yy-cum-hover-buffer) .yy-cum-header {
+      #${WIDGET_ID}[data-auto-hide="true"]:not(:hover, .yy-cum-settings-open, .yy-cum-hover-buffer, :has(:focus-visible)) .yy-cum-header {
         min-height: 24px;
         margin-bottom: 0;
       }
 
-      #${WIDGET_ID}[data-auto-hide="true"]:not(:hover):not(.yy-cum-settings-open):not(.yy-cum-hover-buffer) > .yy-cum-row,
-      #${WIDGET_ID}[data-auto-hide="true"]:not(:hover):not(.yy-cum-settings-open):not(.yy-cum-hover-buffer) > .yy-mum-block,
-      #${WIDGET_ID}[data-auto-hide="true"]:not(:hover):not(.yy-cum-settings-open):not(.yy-cum-hover-buffer) .yy-cum-settings-button,
-      #${WIDGET_ID}[data-auto-hide="true"]:not(:hover):not(.yy-cum-settings-open):not(.yy-cum-hover-buffer) > .yy-cum-settings-panel {
+      #${WIDGET_ID}[data-auto-hide="true"]:not(:hover, .yy-cum-settings-open, .yy-cum-hover-buffer, :has(:focus-visible))
+        :is(.yy-cum-row, .yy-mum-block, .yy-cum-status, .yy-cum-settings-button, .yy-cum-settings-panel) {
         display: none !important;
       }
 
@@ -419,8 +426,7 @@
         box-shadow: 0 2px 10px rgba(0,0,0,.32);
       }
 
-      #${WIDGET_ID}.yy-cum-loading { opacity: .76; }
-      #${WIDGET_ID}.yy-cum-error { opacity: .82; }
+      #${WIDGET_ID}.yy-cum-error > .yy-cum-row { opacity: .68; }
 
       #${WIDGET_ID} .yy-cum-header {
         display: flex;
@@ -432,9 +438,48 @@
 
       #${WIDGET_ID} .yy-cum-title {
         font-weight: 700;
+        font-size: var(--yy-collapsed-title, min(1em, 15px));
         letter-spacing: .01em;
         opacity: .88;
       }
+
+      #${WIDGET_ID} .yy-cum-refresh {
+        display: inline-flex;
+        flex: 1;
+        min-width: 0;
+        align-items: center;
+        justify-content: space-between;
+        gap: 4px;
+        padding: 0;
+        margin: 0 6px 0 0;
+        border: 0;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        white-space: nowrap;
+        cursor: pointer;
+      }
+
+      #${WIDGET_ID} .yy-cum-status {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        font: 500 11px/1.5 system-ui, sans-serif;
+        font-variant-numeric: tabular-nums;
+        opacity: .72;
+      }
+      #${WIDGET_ID} .yy-cum-status::before {
+        content: "↻";
+        font-size: 15px;
+      }
+      #${WIDGET_ID} .yy-cum-refresh:hover .yy-cum-status { opacity: 1; }
+      #${WIDGET_ID}.yy-cum-error .yy-cum-status {
+        background: rgba(227, 146, 14, .21);
+        border-radius: 5px;
+        padding: 0 5px;
+        opacity: 1;
+      }
+      #${WIDGET_ID}.yy-cum-error .yy-cum-status::before { content: "!"; font-size: 12px; font-weight: 800; }
 
       #${WIDGET_ID} .yy-cum-settings-button {
         display: inline-grid;
@@ -466,9 +511,9 @@
 
       #${WIDGET_ID} .yy-cum-row {
         display: grid;
-        grid-template-columns: 26px minmax(98px, 1fr) 48px 84px;
+        grid-template-columns: 2em minmax(0, 1fr) 3.4em 6.5em;
         align-items: center;
-        gap: 8px;
+        gap: .5em;
         height: 30px;
         white-space: nowrap;
       }
@@ -525,6 +570,10 @@
         top: 0;
         left: calc(100% + 8px);
         width: 304px;
+        max-width: calc(100vw - 24px);
+        max-height: calc(100vh - 22px);
+        overflow-y: auto;
+        overscroll-behavior: contain;
         box-sizing: border-box;
         padding: 12px;
         border: 1px solid rgba(0,0,0,.12);
@@ -537,16 +586,26 @@
         line-height: 1.2;
       }
 
-      /* 设置面板固定从主卡片右侧弹出。两者之间保留 8px 视觉间距，
-         用透明命中区横向桥接，避免鼠标穿过缝隙时触发 auto-hide。 */
-      #${WIDGET_ID} .yy-cum-settings-panel::before {
+      /* Bridge the gap outside the scrollable panel so auto-hide survives pointer travel. */
+      #${WIDGET_ID}.yy-cum-settings-open:not([data-panel="below"])::after {
         content: "";
         position: absolute;
-        left: -9px;
         top: 0;
-        bottom: 0;
+        left: 100%;
         width: 9px;
-        pointer-events: auto;
+        height: 100%;
+      }
+      #${WIDGET_ID}.yy-cum-settings-open[data-panel="left"]::after { left: -9px; }
+
+      /* On narrow screens keep the gear accessible above the panel. */
+      #${WIDGET_ID}[data-panel="left"] .yy-cum-settings-panel {
+        left: auto;
+        right: calc(100% + 8px);
+      }
+      #${WIDGET_ID}[data-panel="below"] .yy-cum-settings-panel {
+        left: -1px;
+        top: 38px;
+        max-height: calc(100vh - 60px);
       }
 
       #${WIDGET_ID}[data-theme="dark"] .yy-cum-settings-panel {
@@ -614,6 +673,7 @@
       }
 
       #${WIDGET_ID} .yy-cum-setting-line select {
+        min-width: 0;
         height: 27px;
         border: 1px solid rgba(127,127,127,.25);
         border-radius: 7px;
@@ -668,12 +728,14 @@
     const root = document.createElement('div');
     root.id = WIDGET_ID;
     root.className = 'yy-cum-loading';
-    root.title = `${t('usageTitle')}。${t('clickRefresh')}`;
 
     const header = document.createElement('div');
     header.className = 'yy-cum-header';
     header.innerHTML = `
-      <span class="yy-cum-title">Work / Codex</span>
+      <button class="yy-cum-refresh" type="button">
+        <span class="yy-cum-title">Work / Codex</span>
+        <span class="yy-cum-status" role="status"></span>
+      </button>
       <button class="yy-cum-settings-button" type="button" aria-label="Display settings" aria-expanded="false" title="Display settings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="3.15"></circle>
@@ -700,7 +762,8 @@
 
     root.addEventListener('click', (event) => {
       if (event.target.closest('.yy-cum-settings-button, .yy-cum-settings-panel')) return;
-      root.classList.add('yy-cum-loading');
+      loading = true;
+      render();
       requestUsage(true);
     });
 
@@ -791,6 +854,7 @@
     const inactive = primary && isPrimaryInactive(windowData);
 
     reset.classList.toggle('yy-cum-inactive', inactive);
+    reset.removeAttribute('title');
 
     if (remaining == null) {
       fill.style.width = '0%';
@@ -801,7 +865,9 @@
 
     fill.style.width = `${remaining}%`;
     percent.textContent = `${Number.isInteger(remaining) ? remaining : remaining.toFixed(1)}%`;
-    reset.textContent = formatCountdown(windowData, primary);
+    const at = inactive ? 0 : resetTime(windowData);
+    reset.textContent = inactive ? '-' : formatCountdown(at);
+    if (at) reset.title = `${t('resetAt')} · ${new Date(at).toLocaleString(resolvedLanguage(), { hour12: false })}`;
   }
 
   function classifyRateLimitWindows(rateLimit) {
@@ -817,7 +883,7 @@
 
     // Older responses historically used primary=5h and secondary=7d.
     // Only fall back to slot order when duration metadata is absent altogether.
-    const hasDurationMetadata = windows.some((w) => Number.isFinite(Number(w?.limit_window_seconds)));
+    const hasDurationMetadata = windows.some((w) => Number(w.limit_window_seconds) > 0);
     if (!hasDurationMetadata) {
       fiveHour = rateLimit?.primary_window || null;
       weekly = rateLimit?.secondary_window || null;
@@ -834,14 +900,23 @@
     setRow(fiveHourValue, fiveHour, true);
     setRow(weeklyValue, weekly, false);
 
-    widget.classList.toggle('yy-cum-error', Boolean(lastError && !payload));
-    if (payload) {
-      widget.classList.remove('yy-cum-loading');
-      const plan = payload.plan_type ? ` · ${payload.plan_type}` : '';
-      widget.title = `${t('usageTitle')}${plan}. ${t('clickRefresh')}`;
-    } else if (lastError) {
-      widget.title = `${t('readError')}: ${lastError}\n${t('retry')}`;
-    }
+    const status = widget.querySelector('.yy-cum-status');
+    const refresh = widget.querySelector('.yy-cum-refresh');
+    const time = fetchedAt ? new Date(fetchedAt).toLocaleTimeString(resolvedLanguage(), {
+      hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+    }) : '';
+    widget.classList.toggle('yy-cum-loading', loading);
+    widget.classList.toggle('yy-cum-error', Boolean(lastError));
+    status.textContent = loading ? t('loading') : lastError
+      ? (payload ? `${t('stale')} · ${time}` : t('retry')) : time;
+    widget.title = [
+      [t('usageTitle'), payload?.plan_type].filter(Boolean).join(' · '),
+      lastError && `${t('readError')} · ${lastError}`,
+      fetchedAt && `${t('updated')} · ${new Date(fetchedAt).toLocaleString(resolvedLanguage(), { hour12: false })}`,
+      t('clickRefresh')
+    ].filter(Boolean).join('\n');
+    refresh.setAttribute('aria-label', widget.title);
+    refresh.setAttribute('aria-busy', String(loading));
   }
 
   function bodyLooksDark() {
@@ -958,14 +1033,14 @@
     const sidebarRight = getSidebarRight();
     // DOM 瞬时变化导致侧栏测量失败时，先保持当前位置，不要跳回页面最左侧。
     // 但连续几次都测不到（窄窗口下侧栏整个消失），说明侧栏真的不在了，贴回左边。
-    if (!(sidebarRight > 0)) {
-      sidebarMissCount += 1;
-      if (sidebarMissCount >= 3) widget.style.left = '12px';
-      return;
-    }
-    sidebarMissCount = 0;
-    const left = Math.round(sidebarRight + 12);
+    sidebarMissCount = sidebarRight > 0 ? 0 : sidebarMissCount + 1;
+    const previous = Number.parseFloat(widget.style.left) || 12;
+    const target = sidebarMissCount > 0 && sidebarMissCount < 3 ? previous : Math.round(sidebarRight + 12);
+    // Reserve the expanded width even when auto-hide is on to avoid shifting under the pointer.
+    const left = Math.max(12, Math.min(target, window.innerWidth - 304 - 12));
     widget.style.left = `${left}px`;
+    widget.dataset.panel = left + 304 + 8 + 304 + 12 <= window.innerWidth ? 'right'
+      : left >= 304 + 8 + 12 ? 'left' : 'below';
   }
 
   function requestUsage(force = false) {
@@ -973,21 +1048,32 @@
       source: 'yy-codex-usage-widget',
       type: MESSAGE_REQUEST,
       force
-    }, '*');
+    }, location.origin);
   }
 
   window.addEventListener('message', (event) => {
     const data = event.data;
     if (event.source !== window || data?.source !== 'yy-codex-usage-meter') return;
 
+    if (data.type === MESSAGE_RESET) {
+      payload = null;
+      fetchedAt = 0;
+      loading = true;
+      lastError = '';
+      render();
+    }
+
     if (data.type === MESSAGE_DATA && data.payload) {
       payload = data.payload;
+      fetchedAt = Number(data.fetchedAt) || Date.now();
+      loading = false;
       lastError = '';
       buildWidget();
       render();
     }
 
     if (data.type === MESSAGE_ERROR) {
+      loading = false;
       lastError = data.message || 'unknown error';
       buildWidget();
       render();
@@ -1035,7 +1121,9 @@
       });
     };
 
-    const layoutObserver = new MutationObserver(schedulePositionUpdate);
+    const layoutObserver = new MutationObserver((changes) => {
+      if (changes.some((change) => !widget.contains(change.target))) schedulePositionUpdate();
+    });
     layoutObserver.observe(document.documentElement, {
       subtree: true,
       childList: true,

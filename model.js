@@ -140,8 +140,12 @@
     if (AUX_RE.test(semPath) || AUX_RE.test(semKey)) return 'auxiliary';
     if (TOOL_RE.test(semPath)) return 'auxiliary';
     // resolved_* semantics are unconfirmed: shown, feeds MATCH?, but never decides.
-    if (/(^|_)resolved(_|$)/.test(semKey)) return 'unknown';
+    if (/(^|_)resolved(_|$)/.test(semPath)) return 'unknown';
     if (REQUEST_RE.test(semPath) || REQUEST_RE.test(semKey)) return 'requested';
+    // Even an "effective_model" sent by the client cannot prove what the server ran.
+    if (ctx.source === 'request' || path.startsWith('request.header.')) {
+      return path === 'model' || path === 'request.model' ? 'requested' : 'unknown';
+    }
 
     // Known ChatGPT response echo: useful evidence, but not authoritative execution evidence.
     if (!ctx.ste && /(^|_)message_metadata_model(_slug)?($|_)/.test(semPath)) return 'requested';
@@ -150,13 +154,12 @@
     if (EFFECTIVE_RE.test(semPath) || EFFECTIVE_RE.test(semKey)) return 'effective';
 
     // response.model / response.created.model / response.completed.model and equivalent final-response semantics.
-    if (identity && ctx.source !== 'request') {
+    if (identity) {
       const leafIsModel = semKey === 'model' || /model_(slug|name|id)$/.test(semKey) || /^(slug|name|id)$/.test(semKey);
       if (leafIsModel && (FINAL_CONTAINER_RE.test(semPath) || FINAL_CONTAINER_RE.test(semEvent))) return 'effective';
       if (leafIsModel && (path === 'model' || /^response\.model$/.test(path))) return 'effective';
     }
 
-    if (ctx.source === 'request' && (path === 'model' || path === 'request.model')) return 'requested';
     return 'unknown';
   }
 
@@ -183,6 +186,11 @@
     try { return JSON.stringify(value); } catch { return String(value); }
   }
 
+  // An unowned frame must not deduplicate a later, anchored observation of the same model.
+  function evidenceSignature(ev) {
+    return JSON.stringify([ev.source, ev.path, ev.raw, ev.category, ev.event, ev.approx]);
+  }
+
   function addEvidence(t, value, path, key, ctx, modelContext = false) {
     if (!t || value === undefined || (typeof value === 'object' && value !== null)) return;
     const identity = identityField(path, key, modelContext, !!ctx.adjacent);
@@ -205,7 +213,7 @@
       api: text(ctx.api || ''),
       approx: !!ctx.approx
     };
-    const sig = [ev.source, ev.path, JSON.stringify(ev.raw), ev.category, ev.event].join('|');
+    const sig = evidenceSignature(ev);
     if (t.evidenceSigs.has(sig)) return;
     t.evidenceSigs.add(sig);
     t.evidence.push(ev);
@@ -216,12 +224,12 @@
       if (at < 0) at = t.evidence.findIndex((e) => e.category === 'requested' && e.source !== 'request');
       if (at < 0) at = 0;
       const [removed] = t.evidence.splice(at, 1);
-      if (removed) t.evidenceSigs.delete([removed.source, removed.path, JSON.stringify(removed.raw), removed.category, removed.event].join('|'));
+      if (removed) t.evidenceSigs.delete(evidenceSignature(removed));
       note('模型证据过多，仅保留最近一部分');
     }
 
     // Legacy buckets kept for backward compatibility and existing diagnostics.
-    if (identity && canonical) {
+    if (identity && canonical && relevant && !ev.approx) {
       const raw = typeof value === 'string' ? value : String(value);
       if (category === 'effective' && ctx.ste && !t.exec.includes(raw)) t.exec.push(raw);
       if (category === 'requested' && /message\.metadata\.model_slug$/.test(path) && !t.echo.includes(raw)) t.echo.push(raw);
@@ -233,8 +241,8 @@
     }
     if (ctx.transport) mark(t, ctx.transport);
     if (ctx.approx) t.approx = true;
-    if (category === 'effective' && identity && canonical && !ctx.approx) t.state = '已确认执行模型';
-    else if (t.state === '已发送') t.state = '流中，收集模型证据';
+    if (category === 'effective' && identity && canonical && relevant && !ctx.approx) t.state = '已确认执行模型';
+    else if (!ctx.approx && t.state === '已发送') t.state = '流中，收集模型证据';
     flush();
   }
 
@@ -246,12 +254,10 @@
 
   function summarizeTurn(t) {
     const key = (e) => cmpKey(e.canonical);
-    const identities = t.evidence.filter((e) => e.identity && e.canonical && e.relevant);
+    // Unowned evidence belongs in Debug only, including request echoes.
+    const identities = t.evidence.filter((e) => e.identity && e.canonical && e.relevant && !e.approx);
     const requestedEvs = identities.filter((e) => e.category === 'requested');
-    const effAll = identities.filter((e) => e.category === 'effective');
-    // Evidence attached only by "latest send" fallback is shown, but never decides the verdict.
-    const effectiveEvs = effAll.filter((e) => !e.approx);
-    const approxEffective = effAll.filter((e) => e.approx);
+    const effectiveEvs = identities.filter((e) => e.category === 'effective');
     const uncertainEvs = identities.filter((e) => e.category === 'auxiliary' || e.category === 'unknown');
 
     let requested = t.requested || representative(requestedEvs);
@@ -299,8 +305,8 @@
     // itself and default_* (account/conversation default) do not.
     const refKeys = new Set([requestedKey, effectiveKey].filter(Boolean));
     const others = new Map();
-    const differingEcho = requestedEvs.filter((e) => !e.approx && e.source !== 'request' && !/(^|_)default(_|$)/.test(semantic(e.path)));
-    for (const e of [...uncertainEvs.filter((x) => !x.approx), ...differingEcho, ...effectiveEvs.filter(superseded)]) {
+    const differingEcho = requestedEvs.filter((e) => e.source !== 'request' && !/(^|_)default(_|$)/.test(semantic(e.path)));
+    for (const e of [...uncertainEvs, ...differingEcho, ...effectiveEvs.filter(superseded)]) {
       const k = key(e);
       if (isConcreteModel(e.canonical) && !refKeys.has(k) && !others.has(k)) {
         others.set(k, typeof e.raw === 'string' ? e.raw : String(e.raw ?? ''));
@@ -326,13 +332,16 @@
     } else if (effectiveKey && requestedCanonical) {
       decision = 'UNKNOWN';
       reason = 'Requested selector is not a concrete model identity';
+    } else if (effectiveKey) {
+      reason = 'Requested model was not captured';
     } else if (isConcreteModel(requestedCanonical)) {
-      const otherRequested = requestedEvs.some((e) => !e.approx && key(e) !== requestedKey && !/(^|_)default(_|$)/.test(semantic(e.path)));
+      const otherRequested = requestedEvs.some((e) => key(e) !== requestedKey && !/(^|_)default(_|$)/.test(semantic(e.path)));
       if (otherRequested || others.size) {
         decision = 'SUSPICIOUS';
         reason = 'A different model appears only in non-authoritative evidence';
       }
     }
+    if (t.state === '请求失败') reason = 'Request failed';
 
     return {
       requested, requestedCanonical, effective, effectiveCanonical, decision, reason,
@@ -439,6 +448,7 @@
       api,
       conversation: id(b.conversation_id),
       exchange: '',
+      handedOff: false,
       turnId: '',
       topics: [],
       userIds: (Array.isArray(b.messages) ? b.messages : [])
@@ -538,18 +548,21 @@
     const exchange = id(meta.turn_exchange_id);
     const turnId = id(meta.working_turn_id) || ctx.turnId;
     const parent = id(meta.parent_id);
-    const live = turns.filter((t) => !ctx.conversation || !t.conversation || t.conversation === ctx.conversation);
+    const live = turns.filter((t) =>
+      (!ctx.conversation || !t.conversation || t.conversation === ctx.conversation) &&
+      (!exchange || !t.exchange || t.exchange === exchange) &&
+      (!turnId || !t.turnId || t.turnId === turnId));
 
     let hit = exchange ? live.find((t) => t.exchange && t.exchange === exchange) : null;
     if (!hit && turnId) hit = live.find((t) => t.turnId && t.turnId === turnId);
     if (!hit && parent) hit = live.find((t) => t.userIds.includes(parent)) || msgOwner.get(parent);
     if (!hit && ctx.topic) hit = turnForTopic(ctx.topic);
-    if (hit) return { turn: hit, approx: false };
-    if (ctx.turn) return { turn: ctx.turn, approx: !!ctx.approx };
+    if (hit && live.includes(hit)) return { turn: hit, approx: false };
+    if (ctx.turn && !ctx.approx) return { turn: ctx.turn, approx: false };
 
     // Frame explicitly names a conversation and exactly one turn in it is still open: treat as anchored.
     if (ctx.conversation) {
-      const open = turns.filter((t) => !t.closed && t.conversation === ctx.conversation);
+      const open = live.filter((t) => !t.closed && t.conversation === ctx.conversation);
       if (open.length === 1) return { turn: open[0], approx: false };
     }
     const last = live[live.length - 1];
@@ -557,11 +570,11 @@
   }
 
   function ensureTurn(ctx, meta) {
-    if (ctx.turn) return ctx;
+    if (ctx.turn && !ctx.approx) return ctx;
     const found = ownerFor(meta || {}, ctx);
     if (found.turn && !found.approx && ctx.topic) rememberTopic(ctx.topic, found.turn);
     if (found.turn && !found.approx && ctx.anchor) ctx.anchor.turn = found.turn;
-    return found.turn ? { ...ctx, turn: found.turn, approx: found.approx } : ctx;
+    return { ...ctx, turn: found.turn, approx: found.approx };
   }
 
   // Stream-local anchor: once any frame in a stream is tied to a turn by id, later frames inherit it.
@@ -690,6 +703,12 @@
     // HTTP stream for a brand-new chat, where the id is the one the server has just assigned.
     const ownNewChat = ctx.turn && !ctx.approx && !ctx.turn.conversation && ctx.transport !== 'WebSocket';
     if (!ownNewChat && isForeignConversation(id(node.conversation_id))) return;
+    // A topic or outer envelope can resolve before the inner event reveals a conflicting id.
+    if (ctx.transport === 'WebSocket' && ctx.turn && !ctx.approx) {
+      const exchange = id(node.turn_exchange_id) || id(node.metadata?.turn_exchange_id);
+      if (exchange && ctx.turn.exchange && ctx.turn.exchange !== exchange) return;
+      if (id(node.conversation_id) && ctx.turn.conversation && ctx.turn.conversation !== node.conversation_id) return;
+    }
 
     let next = ctx;
     if (id(node.conversation_id) || id(node.turn_id)) {
@@ -700,16 +719,18 @@
       };
     }
 
-    if (depth === 0) {
-      const resolved = ensureTurn(anchored(next), node);
-      next = resolved;
+    // A WebSocket envelope may have no identifiers until the nested SSE event.
+    if (depth === 0 || ((!next.turn || next.approx) &&
+        (id(node.conversation_id) || id(node.turn_exchange_id) || id(node.working_turn_id) || id(node.turn_id)))) {
+      next = ensureTurn(anchored(next), node);
       if (next.turn && !next.approx && !next.turn.conversation && id(node.conversation_id)) {
         next.turn.conversation = id(node.conversation_id);
       }
       seenEvent(next.turn, next.event || String(node.type || ''));
     }
 
-    if (node.type === 'stream_handoff' && next.turn && !next.approx) {
+    if (node.type === 'stream_handoff' && next.turn && !next.approx && next.source !== 'request') {
+      next.turn.handedOff = true;
       next.turn.exchange = id(node.turn_exchange_id) || next.turn.exchange;
       next.turn.conversation = next.turn.conversation || id(node.conversation_id);
       if (Array.isArray(node.options)) {
@@ -723,11 +744,11 @@
       flush();
     }
 
-    if (node.author && node.metadata && typeof node.metadata === 'object') {
+    if (next.source !== 'request' && node.author && node.metadata && typeof node.metadata === 'object') {
       const mid = id(node.id);
       const found = ownerFor(node.metadata, next);
       if (found.turn) {
-        if (mid) {
+        if (mid && !found.approx) {
           msgOwner.set(mid, found.turn);
           if (msgOwner.size > 600) msgOwner.delete(msgOwner.keys().next().value);
         }
@@ -737,16 +758,18 @@
           if (next.anchor) next.anchor.turn = found.turn;
           if (next.topic) rememberTopic(next.topic, found.turn);
         }
-        if (node.end_turn === true) found.turn.closed = true;
         next = { ...next, turn: found.turn, approx: found.approx, role: node.author?.role,
           subDispatch: next.subDispatch || isSubDispatchMessage(node, found.turn) };
+        if (node.end_turn === true && !next.approx && !next.subDispatch) {
+          found.turn.closed = true;
+        }
       }
     }
 
     const ste = next.ste || isSteNode(node, path, next);
     if (ste) {
-      next = ensureTurn({ ...next, ste: true });
-      if (next.turn) {
+      next = { ...next, ste: true };
+      if (next.turn && !next.approx && !next.subDispatch && next.source !== 'request') {
         for (const key of STE_FLAGS) {
           if (key in node && (typeof node[key] !== 'object' || node[key] === null)) {
             next.turn.flags[key] = typeof node[key] === 'string' ? text(node[key]) : node[key];
@@ -758,7 +781,7 @@
     for (const [key, value] of Object.entries(node)) {
       const here = path ? `${path}.${key}` : key;
 
-      if (key === 'encoded_item' && typeof value === 'string') {
+      if (next.source !== 'request' && key === 'encoded_item' && typeof value === 'string') {
         const anchor = { turn: next.approx ? null : next.turn };
         makeStream((v, name) => {
           const base = anchor.turn ? { ...next, turn: anchor.turn, approx: false } : next;
@@ -819,7 +842,7 @@
     }
 
     if (node.type === 'done' || node.type === 'conversation_turn_done' || node.type === 'message_stream_complete') {
-      if (next.turn) { next.turn.closed = true; finalizeState(next.turn); flush(); }
+      if (!next.approx && !next.subDispatch && next.source !== 'request') closeStream(next.turn);
     }
   }
 
@@ -837,6 +860,12 @@
     turn.closed = true;
     finalizeState(turn);
     flush();
+  }
+
+  function failRequest(turn) {
+    if (!turn) return;
+    turn.state = '请求失败';
+    closeStream(turn);
   }
 
   /* ---------------- fetch ---------------- */
@@ -873,10 +902,19 @@
 
       const promise = Reflect.apply(target, self, args);
       promise.then((response) => {
+        if (!response.ok) {
+          // An error payload may echo the requested model. It cannot prove execution.
+          if (ep.kind === 'send') void bodyRead.then(() => failRequest(turn));
+          return;
+        }
         const stream = /text\/event-stream/i.test(response.headers.get('content-type') || '');
         if (ep.kind === 'sniff' && !stream) return;
         let clone;
-        try { clone = response.clone(); } catch { note('响应不可复制'); return; }
+        try { clone = response.clone(); } catch {
+          note('响应不可复制');
+          if (ep.kind === 'send') void bodyRead.then(() => closeStream(turn));
+          return;
+        }
         void (async () => {
           await bodyRead;
           // Resume streams whose URL carries a topic announced by stream_handoff are anchored directly.
@@ -892,14 +930,14 @@
             event: '', role: '', ste: false, approx: false, modelContext: false, adjacent: false, modelKey: ''
           };
           collectResponseHeaders(baseCtx, response.headers);
-          if (!clone.body) return;
+          if (!clone.body) { closeStream(turn); return; }
 
           const reader = clone.body.getReader();
           const decoder = new TextDecoder();
           const parser = stream
             ? makeStream((v, name) => consume(v, anchored({ ...baseCtx, source: 'SSE', event: name })))
             : null;
-          let total = 0, buffer = '', handedOff = false;
+          let total = 0, buffer = '';
           try {
             for (;;) {
               const { done, value } = await reader.read();
@@ -918,11 +956,12 @@
               const v = parse(buffer + decoder.decode());
               if (v) consume(v, baseCtx);
             }
-            handedOff = !!turn?.exchange;
-            if (ep.kind === 'send' && !handedOff) closeStream(turn);
-          } finally { try { reader.releaseLock(); } catch {} }
+          } finally {
+            try { reader.releaseLock(); } catch {}
+            if (ep.kind === 'send' && !turn?.handedOff) closeStream(turn);
+          }
         })().catch(() => note('响应采集失败，页面请求不受影响'));
-      }, () => { if (turn) { turn.state = '请求失败'; turn.closed = true; flush(); } });
+      }, () => { if (ep.kind === 'send') void bodyRead.then(() => failRequest(turn)); });
       return promise;
     }
   });
@@ -992,6 +1031,7 @@
 
       this.addEventListener('loadend', () => {
         if (paused) return;
+        if (this.status === 0 || this.status >= 400) { failRequest(turn); return; }
         try {
           const stream = /text\/event-stream/i.test(this.getResponseHeader?.('content-type') || '');
           // Like fetch(), the generic sniff channel only reads actual event streams.
@@ -1024,8 +1064,8 @@
             const v = this.responseType === 'json' ? this.response : parse(this.responseText);
             if (v) consume(v, ctx);
           }
-          if (meta.ep.kind === 'send' && !turn?.exchange) closeStream(turn);
         } catch { note('XHR 响应不可读'); }
+        finally { if (turn && !turn.handedOff) closeStream(turn); }
       }, { once: true });
     }
     return nativeSend.apply(this, arguments);

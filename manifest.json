@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "模型 · 额度监测 for ChatGPT",
-  "version": "0.8.7",
-  "description": "在 ChatGPT 网页左上角显示 5 小时 / 7 天剩余额度，并收集本轮全部 model evidence，区分 requested/effective/auxiliary/unknown 后判断模型路由。",
+  "version": "0.9.0",
+  "description": "显示 ChatGPT 的 5 小时和 7 天剩余额度、更新时间与重置倒计时，核对请求模型和服务端报告的执行模型。",
   "minimum_chrome_version": "111",
   "content_scripts": [
     {
